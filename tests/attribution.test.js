@@ -4,12 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { sha256 } from '../common/contracts.js';
+import { readCapture } from '../capture/protocol.js';
 import { ImageCatalog } from '../images/catalog.js';
 import { inspectElf } from '../images/elf.js';
 import { attributeCapture } from '../resolve/attribution.js';
 import { traceWindow } from '../resolve/trace.js';
-import { makeCapture, makeHeader, normalEvents, prepareRig, sample } from '../samples/rig.js';
-import { elfBytes, locations, logicalMap, logicalPc } from '../samples/synthetic-elf.js';
+import { makeCapture, makeHeader, normalEvents, prepareRig, sample, skidSample } from '../samples/rig.js';import { elfBytes, locations, logicalMap, logicalPc } from '../samples/synthetic-elf.js';
 
 const begin = { kind: 'begin', phase: 'stabilize' };
 const end = { kind: 'end', phase: 'stabilize' };
@@ -204,4 +204,130 @@ test('content bytes, rather than a shared path or build ID, identify observed na
   assert.equal(leaf.example.frames[1].symbol, 'rig_cycle');
   assert.equal(leaf.weight, 4);
   assert.equal(attribution.phases[0].completeStacks, 20);
+});
+
+test('a precise sample is responsible for its own instruction and records no window', async t => {
+  const { add, catalog } = await catalogue(t);
+  const entry = await add(elfBytes());
+  const data = shaped([
+    { kind: 'snapshot', mappings: [logicalMap(entry.digest)] },
+    begin, sample(logicalPc(16), 5), end,
+  ]);
+  const [phase] = (await attributeCapture(data, catalog.view())).phases;
+  assert.equal(phase.responsibility.attributed, 5);
+  assert.equal(phase.responsibility.precise, 5);
+  assert.equal(phase.responsibility.skid, 0);
+  const leaf = phase.leaves.find(item => item.name === 'rig_fuse');
+  assert.equal(leaf.precise, 5);
+  assert.equal(leaf.example.mode, 'precise');
+  assert.equal(leaf.example.responsibility.outcome, 'unique');
+  assert.deepEqual(leaf.example.responsibility.missing, []);
+  assert.equal(leaf.example.window, undefined);
+});
+
+test('a skid window inside one function names that function without promoting the successor address', async t => {
+  const { add, catalog } = await catalogue(t);
+  const entry = await add(elfBytes());
+  // The reported PC is in a later function (rig_cycle); the window lies in rig_fuse.
+  const data = shaped([
+    { kind: 'snapshot', mappings: [logicalMap(entry.digest)] },
+    begin,
+    skidSample(logicalPc(48), 7, { start: logicalPc(16), end: logicalPc(28) }),
+    end,
+  ]);
+  const [phase] = (await attributeCapture(data, catalog.view())).phases;
+  assert.equal(phase.responsibility.attributed, 7);
+  assert.equal(phase.responsibility.skid, 7);
+  assert.equal(phase.responsibility.precise, 0);
+  assert.equal(phase.leaves.length, 1);
+  const leaf = phase.leaves[0];
+  assert.equal(leaf.name, 'rig_fuse');
+  assert.equal(leaf.skid, 7);
+  assert.equal(leaf.precise, 0);
+  assert.equal(leaf.example.mode, 'skid');
+  assert.deepEqual(leaf.example.responsibility.candidates.map(item => item.name), ['rig_fuse']);
+  assert.equal(leaf.example.responsibility.displayed.symbol ?? leaf.example.frames[0].symbol, 'rig_cycle');
+  assert.deepEqual(leaf.example.window, { start: logicalPc(16), end: logicalPc(28) });
+});
+
+test('a window spanning several functions is limited to candidates and keeps its observed path', async t => {
+  const { add, catalog } = await catalogue(t);
+  const entry = await add(elfBytes());
+  const data = shaped([
+    { kind: 'snapshot', mappings: [logicalMap(entry.digest)] },
+    begin,
+    skidSample(logicalPc(32), 9, { start: logicalPc(16), end: logicalPc(64) }, [logicalPc(64)]),
+    end,
+  ]);
+  const attribution = await attributeCapture(data, catalog.view());
+  const [phase] = attribution.phases;
+  assert.equal(phase.responsibility.attributed, 0);
+  assert.equal(phase.responsibility.limitedWeight, 9);
+  assert.equal(phase.leaves.length, 0);
+  assert.equal(phase.responsibility.limited.length, 1);
+  const group = phase.responsibility.limited[0];
+  assert.deepEqual(group.candidates.map(item => item.name), ['rig_cycle', 'rig_fuse', 'rig_trim']);
+  assert.deepEqual(group.observedAt, [3]);
+  assert.equal(group.skid, 9);
+  const example = group.examples[0];
+  assert.equal(example.mode, 'skid');
+  assert.equal(example.responsibility.spansFunctions, true);
+  assert.equal(example.frames[0].symbol, 'rig_trim');
+  assert.equal(example.responsibility.positions[1].symbol, 'rig_cycle');
+  const trace = await traceWindow(data, catalog.view(attribution.sources), 3, 3);
+  assert.equal(trace.records[0].responsibility.outcome, 'limited');
+  assert.equal(trace.records[0].responsibility.displayed.name, 'rig_trim');
+});
+
+test('a window outside function bytes or executable segments reports its specific missing evidence', async t => {
+  const { add, catalog } = await catalogue(t);
+  const entry = await add(elfBytes());
+  const data = shaped([
+    { kind: 'snapshot', mappings: [logicalMap(entry.digest)] },
+    begin,
+    // Padding inside the executable segment but between sized functions.
+    skidSample(logicalPc(16), 3, { start: logicalPc(0x48), end: logicalPc(0x50) }),
+    // Unmapped bytes: outside any executable mapping.
+    skidSample(logicalPc(16), 2, { start: '0x70000000', end: '0x70000010' }),
+    end,
+  ]);
+  const [phase] = (await attributeCapture(data, catalog.view())).phases;
+  assert.equal(phase.responsibility.attributed, 0);
+  assert.equal(phase.responsibility.limitedWeight, 0);
+  const reasons = phase.responsibility.unresolved.map(item => [item.reason, item.weight]);
+  assert.ok(reasons.some(([reason]) => reason === 'outside-function-bytes'));
+  assert.ok(reasons.some(([reason]) => reason === 'window-not-fully-mapped'));
+});
+
+test('skid records require an explicit bounded window and cannot borrow precise semantics', async t => {
+  const { add, catalog } = await catalogue(t);
+  const entry = await add(elfBytes());
+  const header = makeHeader('address-check', 'v1');
+  const drain = bytes => [...readCapture(bytes).events];
+  const unbounded = makeCapture(header, [
+    { kind: 'snapshot', mappings: [logicalMap(entry.digest)] },
+    begin, { kind: 'sample', mode: 'skid', frames: [{ pc: logicalPc(16), role: 'pc' }], weight: 1 }, end,
+  ]);
+  assert.throws(() => drain(unbounded), /skid sample must declare/);
+  const oversized = makeCapture(header, [
+    { kind: 'snapshot', mappings: [logicalMap(entry.digest)] },
+    begin,
+    { kind: 'sample', mode: 'skid', skid: { start: logicalPc(16), end: '0x60002000' },
+      frames: [{ pc: logicalPc(16), role: 'pc' }], weight: 1 },
+    end,
+  ]);
+  assert.throws(() => drain(oversized), /at most 4096 bytes/);
+  const withWindow = makeCapture(header, [
+    { kind: 'snapshot', mappings: [logicalMap(entry.digest)] },
+    begin,
+    { kind: 'sample', mode: 'precise', skid: { start: logicalPc(16), end: logicalPc(32) },
+      frames: [{ pc: logicalPc(16), role: 'pc' }], weight: 1 },
+    end,
+  ]);
+  assert.throws(() => drain(withWindow), /precise sample cannot declare/);
+  const attribution = await attributeCapture(makeCapture(header, [
+    { kind: 'snapshot', mappings: [logicalMap(entry.digest)] },
+    begin, skidSample(logicalPc(16), 4, { start: logicalPc(16), end: logicalPc(32) }), end,
+  ]), catalog.view());
+  assert.equal(attribution.phases[0].leaves[0].name, 'rig_fuse');
 });

@@ -1,7 +1,7 @@
 import { hex, integer, requireEvidence } from '../common/contracts.js';
 import { MappingEpochs } from '../capture/epochs.js';
 import { MAX_RECORDS, readCapture } from '../capture/protocol.js';
-import { resolveFrames } from './attribution.js';
+import { resolveFrames, resolveResponsibility } from './attribution.js';
 
 const MAX_SLICE = 128;
 
@@ -28,12 +28,15 @@ async function explain(event, header, epochs, images) {
       return { ...position, lostSamples: event.lostSamples, invalidatesActiveInventory: true };
     case 'sample': {
       const frames = await resolveFrames(event.frames, header, epochs, images);
+      const responsibility = await resolveResponsibility(event, frames, header, epochs, images);
       return {
         ...position,
         weight: event.weight,
+        mode: responsibility.mode,
         leafAttributed: !frames[0].reason,
         completeStack: frames.every(frame => !frame.reason),
         frames,
+        responsibility,
       };
     }
     case 'seal':

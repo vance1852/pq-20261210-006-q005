@@ -68,6 +68,16 @@ export function sample(pc, weight, callers = []) {
   return { kind: 'sample', frames: [frame(pc), ...callers.map(address => frame(address, 'return'))], weight };
 }
 
+export function skidSample(pc, weight, skid, callers = []) {
+  return {
+    kind: 'sample',
+    mode: 'skid',
+    skid,
+    frames: [frame(pc), ...callers.map(address => frame(address, 'return'))],
+    weight,
+  };
+}
+
 export function observedMapping(observed, image, id = 'rig-code') {
   return { ...observed.mapping, id, image };
 }

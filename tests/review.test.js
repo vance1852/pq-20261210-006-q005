@@ -137,3 +137,201 @@ test('delta confidence accounts for independent missing weight in both captures'
   assert.equal(compareReleases(unobserved, stillUnobserved).phases[0].watch[0].reason,
     'function-unobserved-in-both-runs');
 });
+
+function skidTarget(weight, precise = 0, skid = weight - precise, image = 'a'.repeat(64), start = '0x4010') {
+  return { name: watched, image, start, weight, precise, skid };
+}
+
+test('precise policy refuses to count skid-window weight as measured responsibility', () => {
+  const policy = makePolicy({ mode: 'precise', watch: [{ symbol: watched, maxShareBp: 1000, maxIncreaseBp: 0 }] });
+  const leaves = [skidTarget(8)];
+  const report = qualify({ phases: [phase({ observed: 20, resolved: 20, leaves })] }, policy);
+  const watch = report.phases[0].watch[0];
+  assert.equal(report.phases[0].mode, 'precise');
+  assert.equal(watch.preciseWeight, 0);
+  assert.equal(watch.skidWeight, 8);
+  assert.equal(watch.minimumWeight, 0);
+  assert.equal(watch.maximumWeight, 8);
+  assert.equal(watch.outcome, 'uncertain');
+});
+
+test('mixed and skid policies count limited-window responsibility but keep the modes auditable', () => {
+  const skid = qualify({ phases: [phase({ observed: 20, resolved: 20, leaves: [skidTarget(9)] })] },
+    makePolicy({ mode: 'skid', watch: [{ symbol: watched, maxShareBp: 4000, maxIncreaseBp: 0 }] }));
+  assert.equal(skid.phases[0].watch[0].minimumWeight, 9);
+  assert.equal(skid.phases[0].watch[0].outcome, 'exceeds-limit');
+  const mixed = qualify({ phases: [phase({ observed: 20, leaves: [skidTarget(9, 3)] })] },
+    makePolicy({ watch: [{ symbol: watched, maxShareBp: 4000, maxIncreaseBp: 0 }] }));
+  assert.equal(mixed.phases[0].watch[0].preciseWeight, 3);
+  assert.equal(mixed.phases[0].watch[0].skidWeight, 6);
+  assert.equal(mixed.phases[0].watch[0].minimumWeight, 9);
+});
+
+test('joint limits ask whether competing candidates can cross their caps simultaneously', () => {
+  const group = {
+    candidates: [
+      { name: 'rig_fuse', image: 'a'.repeat(64), start: '0x4010' },
+      { name: 'rig_trim', image: 'a'.repeat(64), start: '0x4020' },
+    ],
+    weight: 10,
+    precise: 0,
+    skid: 10,
+    missing: [],
+    observedAt: [4],
+    examples: [],
+  };
+  const row = phase({
+    observed: 20, resolved: 10,
+    leaves: [skidTarget(5, 5, 0)],
+  });
+  row.leaves.push({ name: 'rig_trim', image: 'a'.repeat(64), start: '0x4020', weight: 0, precise: 0, skid: 0 });
+  row.responsibility = { attributed: 5, limitedWeight: 10, limited: [group] };
+  const policy = makePolicy({ watch: [
+    { symbol: 'rig_fuse', maxShareBp: 5000, maxIncreaseBp: 0 },
+    { symbol: 'rig_trim', maxShareBp: 5000, maxIncreaseBp: 0 },
+  ] });
+  const report = qualify({ phases: [row] }, policy);
+  assert.equal(report.phases[0].joint.length, 1);
+  const joint = report.phases[0].joint[0];
+  assert.deepEqual(joint.members.map(member => member.symbol), ['rig_fuse', 'rig_trim']);
+  // rig_fuse needs 6 more samples to top 50% of 20; rig_trim needs 11. The shared
+  // unresolved pool holds exactly 5, so both crossings cannot hold at once.
+  assert.deepEqual(joint.members.map(member => member.neededWeight), [6, 11]);
+  assert.equal(joint.outcome, 'cannot-exceed-jointly');
+  assert.equal(report.phases[0].watch.find(item => item.symbol === 'rig_trim').outcome, 'uncertain');
+});
+
+test('joint limits confirm simultaneous crossings only when the shared pool covers every deficit', () => {
+  const group = {
+    candidates: [
+      { name: 'rig_fuse', image: 'a'.repeat(64), start: '0x4010' },
+      { name: 'rig_trim', image: 'a'.repeat(64), start: '0x4020' },
+    ],
+    weight: 4,
+    precise: 0,
+    skid: 4,
+    missing: [],
+    observedAt: [4],
+    examples: [],
+  };
+  const row = phase({
+    observed: 20, resolved: 6,
+    leaves: [
+      { name: 'rig_fuse', image: 'a'.repeat(64), start: '0x4010', weight: 3, precise: 3, skid: 0 },
+      { name: 'rig_trim', image: 'a'.repeat(64), start: '0x4020', weight: 3, precise: 3, skid: 0 },
+    ],
+  });
+  row.responsibility = { attributed: 6, limitedWeight: 4, limited: [group] };
+  const policy = makePolicy({ watch: [
+    { symbol: 'rig_fuse', maxShareBp: 3000, maxIncreaseBp: 0 },
+    { symbol: 'rig_trim', maxShareBp: 3000, maxIncreaseBp: 0 },
+  ] });
+  const report = qualify({ phases: [row] }, policy);
+  const joint = report.phases[0].joint[0];
+  // Each needs 4 more samples to top 30% of 20 and the shared group holds 4, so both
+  // crossings fit and the individual uncertainties stand.
+  assert.deepEqual(joint.members.map(member => member.neededWeight), [4, 4]);
+  assert.equal(joint.outcome, 'uncertain-jointly');
+  assert.equal(report.outcome, 'hold');
+});
+
+test('joint groups carry the observed positions and missing evidence needed for review', () => {
+  const group = {
+    candidates: [
+      { name: 'rig_fuse', image: 'a'.repeat(64), start: '0x4010' },
+      { name: 'rig_trim', image: 'a'.repeat(64), start: '0x4020' },
+    ],
+    weight: 6,
+    precise: 0,
+    skid: 6,
+    missing: ['outside-function-bytes'],
+    observedAt: [4],
+    examples: [{ seq: 4, mode: 'skid', window: { start: '0x60000010', end: '0x60000040' },
+      responsibility: { positions: [{ index: 0, pc: '0x60000030', symbol: 'rig_cycle' }], missing: ['outside-function-bytes'] } }],
+  };
+  const row = phase({ observed: 20, resolved: 8, leaves: [] });
+  row.responsibility = { attributed: 8, limitedWeight: 6, limited: [group] };
+  const policy = makePolicy({ watch: [
+    { symbol: 'rig_fuse', maxShareBp: 4000, maxIncreaseBp: 0 },
+    { symbol: 'rig_trim', maxShareBp: 4000, maxIncreaseBp: 0 },
+  ] });
+  const report = qualify({ phases: [row] }, policy);
+  const joint = report.phases[0].joint[0];
+  assert.deepEqual(joint.missing, ['outside-function-bytes']);
+  assert.deepEqual(joint.observedAt, [4]);
+  assert.equal(joint.examples[0].responsibility.positions[0].symbol, 'rig_cycle');
+});
+
+test('a comparison across evidence modes is limited to what both modes jointly support', () => {
+  // The candidate's rig_fuse weight arrived only through skid windows. A change can
+  // only be claimed from precise weight on both sides, so the recorded difference is
+  // reported as a mode caveat rather than a proved regression.
+  const policy = makePolicy({ maxUnknownBp: 10000, watch: [{ symbol: watched, maxShareBp: 10000, maxIncreaseBp: 1000 }] });
+  const before = trial('run-a', 'r1', phase({ leaves: [skidTarget(5, 5)] }), policy);
+  const after = trial('run-b', 'r2', phase({ leaves: [skidTarget(7)] }), policy);
+  after.qualification.phases[0].mode = 'skid';
+  const comparison = compareReleases(before, after);
+  assert.deepEqual(comparison.phases[0].caveats, ['different-evidence-mode:mixed:skid']);
+  assert.deepEqual(comparison.phases[0].blockers, []);
+  // Skid-only weight is not precise responsibility, so the candidate's proven minimum
+  // is zero and only a drop to zero can be jointly supported.
+  assert.equal(comparison.phases[0].watch[0].candidateMinimumWeight, 0);
+  assert.equal(comparison.phases[0].watch[0].minimumDeltaBp, -2500);
+  assert.equal(comparison.phases[0].outcome, 'within-limit');
+
+  // Two precise runs with the same evidence mode still prove a regression.
+  const preciseAfter = trial('run-b', 'r2', phase({ leaves: [target(12)] }), policy);
+  const shared = compareReleases(trial('run-a', 'r1', phase({ leaves: [target(5)] }), policy), preciseAfter);
+  assert.deepEqual(shared.phases[0].blockers, []);
+  assert.deepEqual(shared.phases[0].caveats, []);
+  assert.equal(shared.phases[0].outcome, 'regression');
+});
+
+test('mode must be one of the accepted responsibility modes', () => {
+  const broken = makePolicy({ mode: 'sampled' });
+  assert.throws(() => readPolicy(Buffer.from(JSON.stringify(broken))), /phase mode must be/);
+});
+
+test('joint conclusions are compared group by group and mark a moved batch as changed', () => {
+  const group = (outcome, symbols) => ({
+    candidates: symbols.map(name => ({ name, image: 'a'.repeat(64), start: `0x${name.length}000` })),
+    weight: 6,
+    observedAt: [4],
+    examples: [],
+    missing: [],
+    outcome,
+    members: symbols.map(name => ({ symbol: name, maxShareBp: 4000, minimumWeight: 2,
+      maximumWeight: 6, neededWeight: 2, outcome: 'uncertain' })),
+    minimumWeight: 4,
+    maximumWeight: 10,
+    minimumShareBp: 2000,
+    maximumShareBp: 5000,
+  });
+  const policy = makePolicy({ maxUnknownBp: 10000 });
+  const base = trial('run-a', 'r1', phase({ observed: 20, resolved: 16, leaves: [] }), policy);
+  const candidate = trial('run-b', 'r2', phase({ observed: 20, resolved: 16, leaves: [] }), policy);
+  base.qualification.phases[0].joint = [group('uncertain-jointly', ['rig_fuse', 'rig_trim'])];
+  candidate.qualification.phases[0].joint = [group('cannot-exceed-jointly', ['rig_fuse', 'rig_trim'])];
+  const comparison = compareReleases(base, candidate);
+  const joint = comparison.phases[0].joint[0];
+  assert.deepEqual(joint.symbols, ['rig_fuse', 'rig_trim']);
+  assert.equal(joint.baselineOutcome, 'uncertain-jointly');
+  assert.equal(joint.candidateOutcome, 'cannot-exceed-jointly');
+  assert.equal(joint.outcome, 'changed');
+  assert.deepEqual(joint.minimumShareBp, { baseline: 2000, candidate: 2000 });
+});
+
+test('a skid successor address is never accepted as precise measured responsibility', () => {
+  const policy = makePolicy({ mode: 'precise', maxUnknownBp: 10000,
+    watch: [{ symbol: watched, maxShareBp: 1000, maxIncreaseBp: 0 }] });
+  // The displayed successor is rig_fuse, but all of the weight arrived through a skid
+  // window, so no precise responsibility exists for the watch.
+  const row = phase({ observed: 20, resolved: 20, leaves: [skidTarget(20)] });
+  row.watchSource = 'skid';
+  const report = qualify({ phases: [row] }, policy);
+  const watch = report.phases[0].watch[0];
+  assert.equal(watch.minimumWeight, 0);
+  assert.equal(watch.preciseWeight, 0);
+  assert.equal(watch.outcome, 'uncertain');
+  assert.equal(report.outcome, 'hold');
+});

@@ -17,10 +17,10 @@ export function requireEvidence(condition, code, detail) {
   if (!condition) throw new EvidenceError(code, detail);
 }
 
-export function fields(value, keys, context) {
+export function fields(value, keys, context, optional = []) {
   requireEvidence(value !== null && typeof value === 'object' && !Array.isArray(value),
     'INVALID_INPUT', `${context} must be an object`);
-  const unknown = Object.keys(value).filter(key => !keys.includes(key));
+  const unknown = Object.keys(value).filter(key => !keys.includes(key) && !optional.includes(key));
   const missing = keys.filter(key => !Object.hasOwn(value, key));
   requireEvidence(!unknown.length && !missing.length, 'INVALID_INPUT',
     `${context} has unexpected fields [${unknown}] or missing fields [${missing}]`);

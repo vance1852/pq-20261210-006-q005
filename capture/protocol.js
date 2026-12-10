@@ -9,6 +9,8 @@ export const MAX_MAPS = 256;
 export const MAX_PHASES = 32;
 export const MAX_FRAMES = 16;
 export const MAX_SAMPLE_WEIGHT = 10000;
+export const MAX_SKID_BYTES = 4096;
+const SAMPLE_MODES = ['precise', 'skid'];
 const ARCHITECTURES = ['x86_64', 'aarch64'];
 const PAGE_SIZES = [4096, 16384, 65536];
 const MAX_LINE_BYTES = 64 * 1024;
@@ -67,10 +69,28 @@ const eventFields = {
   seal: ['samples', 'lostSamples'],
 };
 
+const optionalEventFields = {
+  sample: ['mode', 'skid'],
+};
+
+// A skid record reports a window rather than an instruction. The window must be stated
+// explicitly: the reported frame addresses are return addresses of callers, not
+// predecessors, so no bound can be inferred from them. An unbounded window cannot be
+// audited and is therefore rejected rather than guessed.
+function skidWindow(spec) {
+  const window = fields(spec, ['start', 'end'], 'sample skid');
+  const start = address(window.start, 'skid start');
+  const end = address(window.end, 'skid end');
+  requireEvidence(start < end && end - start <= BigInt(MAX_SKID_BYTES), 'INVALID_INPUT',
+    `skid window must be a nonempty range of at most ${MAX_SKID_BYTES} bytes`);
+  return { start, end };
+}
+
 function checkEvent(row, header, expected) {
-  const keys = row && Object.hasOwn(eventFields, row.kind) ? eventFields[row.kind] : null;
-  requireEvidence(keys, 'INVALID_INPUT', 'unsupported capture event');
-  fields(row, ['kind', 'seq', ...keys], row.kind);
+  const kind = row && Object.hasOwn(eventFields, row.kind) ? row.kind : null;
+  requireEvidence(kind, 'INVALID_INPUT', 'unsupported capture event');
+  const keys = eventFields[kind];
+  fields(row, ['kind', 'seq', ...keys], kind, optionalEventFields[kind] ?? []);
   requireEvidence(row.seq === expected, 'CAPTURE_SEQUENCE',
     `expected sequence ${expected}, got ${row.seq}`);
   switch (row.kind) {
@@ -88,10 +108,24 @@ function checkEvent(row, header, expected) {
       row.mappings = list(row.mappings, 0, MAX_MAPS, 'snapshot mappings')
         .map(item => mapping(item, header.pageSize));
       break;
-    case 'sample':
+    case 'sample': {
       integer(row.weight, 'sample weight', 1, MAX_SAMPLE_WEIGHT);
       row.frames = list(row.frames, 1, MAX_FRAMES, 'frames').map(frame);
+      const mode = row.mode ?? 'precise';
+      requireEvidence(SAMPLE_MODES.includes(mode), 'INVALID_INPUT',
+        'sample mode must be precise or skid');
+      if (mode === 'precise') {
+        requireEvidence(!Object.hasOwn(row, 'skid'), 'INVALID_INPUT',
+          'a precise sample cannot declare an observed skid window');
+        delete row.mode;
+        break;
+      }
+      row.mode = mode;
+      requireEvidence(Object.hasOwn(row, 'skid'), 'INVALID_INPUT',
+        'a skid sample must declare the observed skid window');
+      row.skid = skidWindow(row.skid);
       break;
+    }
     case 'gap':
       integer(row.lostSamples, 'lost sample weight', 0, MAX_RECORDS * MAX_SAMPLE_WEIGHT);
       break;

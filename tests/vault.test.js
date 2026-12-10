@@ -154,3 +154,44 @@ test('receipt chain detects rewritten predecessors and revision gaps', async t =
   await unlink(join(directory, '0001.json'));
   await assert.rejects(vault.history('chain'), { code: 'EVIDENCE_INTEGRITY', message: /missing or unexpected revision/ });
 });
+
+test('committed skid evidence exposes responsible candidates and joint limits through show and trace', async t => {
+  const { vault, binary, image, policy } = await lab(t);
+  await vault.register(binary);
+  const directory = await mkdtemp(join(tmpdir(), 'airbench-skid-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const capture = join(directory, 'skid.ndjson');
+  const jointPolicy = join(directory, 'joint.json');
+  // A window spanning rig_fuse and rig_trim leaves two candidates for one batch. Both
+  // are watched and both would cross their cap if the whole batch were theirs, but the
+  // batch is shared, so the crossings cannot all be true at once.
+  const data = makeCapture(makeHeader('run-skid', 'v1'), [
+    { kind: 'snapshot', mappings: [logicalMap(image)] },
+    { kind: 'begin', phase: 'stabilize' },
+    { kind: 'sample', mode: 'skid', weight: 10,
+      skid: { start: logicalPc(16), end: logicalPc(0x50) }, frames: [{ pc: logicalPc(0x50), role: 'pc' }] },
+    { kind: 'end', phase: 'stabilize' },
+  ]);
+  await writeFile(capture, data);
+  await writeFile(jointPolicy, jsonBytes(makePolicy({ maxLostBp: 10000, maxUnknownBp: 10000,
+    minCompleteStackBp: 0, mode: 'skid', watch: [
+      { symbol: 'rig_fuse', maxShareBp: 6000, maxIncreaseBp: 0 },
+      { symbol: 'rig_trim', maxShareBp: 6000, maxIncreaseBp: 0 },
+    ] })));
+  const review = await vault.commit('skid-case', 0, capture, jointPolicy);
+  assert.equal(review.phases[0].mode, 'skid');
+  const phase = review.phases[0];
+  assert.equal(phase.outcome, 'hold');
+  assert.equal(phase.joint.length, 1);
+  const joint = phase.joint[0];
+  assert.deepEqual(joint.candidates.map(item => item.name), ['rig_cycle', 'rig_fuse', 'rig_trim']);
+  assert.equal(joint.outcome, 'cannot-exceed-jointly');
+  assert.deepEqual(joint.observedAt, [3]);
+  assert.ok(joint.missing.includes('outside-function-bytes'));
+  const trace = await vault.trace('skid-case', 1, 3, 3);
+  assert.equal(trace.records[0].mode, 'skid');
+  assert.equal(trace.records[0].responsibility.outcome, 'limited');
+  assert.deepEqual(trace.records[0].responsibility.candidates.map(item => item.name),
+    ['rig_cycle', 'rig_fuse', 'rig_trim']);
+  assert.equal((await vault.replay('skid-case', 1)).replayed, true);
+});

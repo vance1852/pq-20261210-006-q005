@@ -60,13 +60,23 @@ export function reviewSummary(record, report) {
       id: phase.id,
       profile: phase.profile,
       outcome: phase.outcome,
+      mode: phase.mode,
       reasons: phase.reasons,
       observed: phase.observed,
       lost: phase.lost,
       resolved: phase.resolved,
       completeStacks: phase.completeStacks,
       rates: phase.rates,
+      responsibility: phase.responsibility ? {
+        attributed: phase.responsibility.attributed,
+        precise: phase.responsibility.precise,
+        skid: phase.responsibility.skid,
+        limitedWeight: phase.responsibility.limitedWeight,
+        unresolvedWeight: phase.responsibility.unresolvedWeight,
+        groups: phase.responsibility.limited.length,
+      } : null,
       watch: phase.watch,
+      joint: phase.joint,
     })),
   };
 }

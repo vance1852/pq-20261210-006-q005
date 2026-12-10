@@ -57,6 +57,16 @@ class ActiveMappings {
     const entry = this.#byStart[firstStartAfter(this.#byStart, pc) - 1];
     return entry && pc < entry.end ? entry : null;
   }
+
+  overlapping(start, end) {
+    const found = [];
+    let index = firstStartAfter(this.#byStart, start);
+    if (index > 0) index -= 1;
+    for (; index < this.#byStart.length && this.#byStart[index].start < end; index += 1) {
+      if (this.#byStart[index].end > start) found.push(this.#byStart[index]);
+    }
+    return found;
+  }
 }
 
 export class MappingEpochs {
@@ -83,6 +93,21 @@ export class MappingEpochs {
       return { reason, snapshotAt: null, gapAt: this.#lastGap };
     }
     return { reason: 'unmapped', snapshotAt: this.#snapshotAt, gapAt: this.#lastGap };
+  }
+
+  // Every executable mapping whose address range intersects [start, end). A skid window
+  // may span a single mapping at one instant; intersecting more than one mapping is the
+  // observable evidence that the location of responsibility cannot be pinned down.
+  intersecting(start, end) {
+    return this.#active.overlapping(start, end);
+  }
+
+  inventory() {
+    return {
+      complete: this.#snapshotAt !== null,
+      snapshotAt: this.#snapshotAt,
+      gapAt: this.#lastGap,
+    };
   }
 
   accept(event) {

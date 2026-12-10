@@ -241,6 +241,39 @@ function regionAt(regions, virtualAddress) {
   return region && virtualAddress < region.end ? region : null;
 }
 
+function firstStartAtOrAfter(regions, address) {
+  let low = 0;
+  let high = regions.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (regions[middle].start <= address) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+// Every function region intersecting [start, end), an ambiguity flag for subranges
+// claimed by more than one distinct function, and the number of window bytes that no
+// sized function covers at all. A window, unlike a single address, must account for
+// all of its bytes rather than silently attributing only the parts that resolve.
+function symbolsIn(regions, start, end) {
+  const symbols = [];
+  let ambiguous = false;
+  let covered = 0n;
+  let index = firstStartAtOrAfter(regions, start);
+  if (index > 0) index -= 1;
+  for (; index < regions.length && regions[index].start < end; index += 1) {
+    const region = regions[index];
+    const rangeStart = region.start > start ? region.start : start;
+    const rangeEnd = region.end < end ? region.end : end;
+    if (rangeStart >= rangeEnd) continue;
+    covered += rangeEnd - rangeStart;
+    if (region.symbol === null) ambiguous = true;
+    else symbols.push(region.symbol);
+  }
+  return { symbols, ambiguous, uncovered: end - start - covered };
+}
+
 export function inspectElf(bytes) {
   const info = header(bytes);
   const { loads, notes } = programs(bytes, info);
@@ -260,6 +293,9 @@ export function inspectElf(bytes) {
       if (region.symbol === null) return { reason: 'ambiguous-symbol' };
       const { start, end, name, aliases } = region.symbol;
       return { name, aliases, start: hex(start), end: hex(end), offset: hex(virtualAddress - start) };
+    },
+    symbolsIn(start, end) {
+      return symbolsIn(regions, start, end);
     },
   };
 }
